@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -13,6 +14,7 @@ from ..config import (
     get_llm_base_url,
     get_llm_model,
     get_max_revisions,
+    get_max_tool_calls,
     get_mock_llm_enabled,
 )
 from ..data.store import store
@@ -28,14 +30,15 @@ from .prompts import (
 from .state import AgentState
 
 
-def get_llm() -> ChatOpenAI | None:
+def get_llm(run_id: str | None = None) -> ChatOpenAI | None:
     """Return the configured LLM, or None when no LLM is available.
 
     When ``DATAPILOT_MOCK_LLM`` is enabled, returns the deterministic mock LLM
     so the whole workflow (tools, charts, revision loop) can run without a key.
+    ``run_id`` scopes per-run mock state (see ``agent.mock_llm``).
     """
     if get_mock_llm_enabled():
-        return get_mock_llm()  # type: ignore[return-value]  # MockLLM mimics the interface
+        return get_mock_llm(run_id)  # type: ignore[return-value]  # MockLLM mimics the interface
     api_key = get_llm_api_key()
     if not api_key:
         return None
@@ -105,7 +108,7 @@ def planner_node(state: AgentState) -> dict[str, Any]:
 
 
 def analyst_node(state: AgentState) -> dict[str, Any]:
-    llm = get_llm()
+    llm = get_llm(state.get("run_id"))
     if llm is None:
         return {
             "analysis": (
@@ -156,32 +159,54 @@ def tools_node(state: AgentState) -> dict[str, Any]:
 
     new_messages = list(messages)
     records = list(state.get("tool_calls") or [])
+    max_tool_calls = state.get("max_tool_calls", get_max_tool_calls())
     for tool_call in last_message.tool_calls:
         name = tool_call.get("name", "")
         args = tool_call.get("args", {}) or {}
-        tool = TOOL_MAP.get(name)
-        if tool is None:
-            result = {"error": f"Unknown tool: {name}"}
+        call_id = tool_call.get("id") or f"call_{len(records) + 1}"
+        sequence = len(records) + 1
+        started = time.perf_counter()
+        if len(records) >= max_tool_calls:
+            # Anti-infinite-loop guard: never execute beyond the cap. The
+            # record is still appended (as an error) so the message flow stays
+            # consistent and the reviewer sees the abort reason.
+            result = {
+                "error": (
+                    f"Tool call limit reached ({max_tool_calls}); further tool "
+                    "execution aborted to prevent an infinite loop"
+                )
+            }
             status = "error"
         else:
-            try:
-                result = tool.invoke(args)
-                status = "success"
-            except Exception as exc:  # noqa: BLE001 - keep agent alive on tool errors
-                result = {"error": str(exc)}
+            tool = TOOL_MAP.get(name)
+            if tool is None:
+                result = {"error": f"Unknown tool: {name}"}
                 status = "error"
+            else:
+                try:
+                    result = tool.invoke(args)
+                    status = "success"
+                except Exception as exc:  # noqa: BLE001 - keep agent alive on tool errors
+                    result = {"error": str(exc)}
+                    status = "error"
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        error = str(result.get("error")) if isinstance(result, dict) and result.get("error") else None
         records.append(
             {
                 "tool": name,
                 "args": args,
                 "status": status,
                 "result": result,
+                "call_id": call_id,
+                "sequence": sequence,
+                "duration_ms": duration_ms,
+                "error": error,
             }
         )
         new_messages.append(
             ToolMessage(
                 content=json.dumps(result, ensure_ascii=False, default=str),
-                tool_call_id=tool_call.get("id") or f"call_{len(records)}",
+                tool_call_id=call_id,
             )
         )
     return {"messages": new_messages, "tool_calls": records}
@@ -192,12 +217,39 @@ class ReviewVerdict(BaseModel):
     reason: str = Field(description="Reason for the review decision")
 
 
+VALID_REVIEW_OUTCOMES = {"PASS", "REVISE", "REVIEW_ERROR"}
+
+
+def resolve_review_outcome(state: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(review, reason)`` from agent state — never defaulting to PASS.
+
+    Serialization-boundary guard (V1.1 remediation): a missing or invalid
+    review outcome resolves to REVIEW_ERROR with an explanatory reason. Only an
+    explicit PASS in the state may serialize as PASS.
+    """
+    review = state.get("review")
+    reason = state.get("review_reason") or ""
+    if review in VALID_REVIEW_OUTCOMES:
+        if review == "REVIEW_ERROR" and not reason:
+            reason = "No review reason recorded; no PASS is issued without review."
+        return review, reason
+    if review is None:
+        return "REVIEW_ERROR", reason or "Review outcome missing from agent state; no PASS is issued."
+    if reason:
+        return "REVIEW_ERROR", (
+            f"Invalid review outcome {review!r}; no PASS is issued. Original reason: {reason}"
+        )
+    return "REVIEW_ERROR", f"Invalid review outcome {review!r}; no PASS is issued."
+
+
 def reviewer_node(state: AgentState) -> dict[str, Any]:
-    llm = get_llm()
+    llm = get_llm(state.get("run_id"))
     if llm is None:
+        # No fail-open: without a reviewer LLM we cannot verify the analysis,
+        # so the explicit REVIEW_ERROR state is returned instead of PASS.
         return {
-            "review": "PASS",
-            "review_reason": "No LLM configured; automatic pass.",
+            "review": "REVIEW_ERROR",
+            "review_reason": "Reviewer LLM is not configured; no PASS is issued without review.",
             "revision_count": state.get("revision_count", 0),
         }
 
@@ -212,14 +264,20 @@ def reviewer_node(state: AgentState) -> dict[str, Any]:
         structured_llm = llm.with_structured_output(ReviewVerdict)
         verdict = structured_llm.invoke([HumanMessage(content=prompt)])
         if isinstance(verdict, dict):
-            review = verdict["verdict"]
-            reason = verdict["reason"]
+            review = verdict.get("verdict")
+            reason = verdict.get("reason", "")
         else:
             review = verdict.verdict
             reason = verdict.reason
-    except Exception:
-        review = "PASS"
-        reason = "Reviewer LLM call failed; automatic pass."
+        if review not in {"PASS", "REVISE"}:
+            raw_verdict = review
+            review = "REVIEW_ERROR"
+            reason = (
+                f"Invalid reviewer verdict {raw_verdict!r}; no PASS is issued on malformed output."
+            )
+    except Exception as exc:  # noqa: BLE001 - reviewer failure must never fail open
+        review = "REVIEW_ERROR"
+        reason = f"Reviewer LLM call failed ({exc}); no PASS is issued on reviewer failure."
 
     revision_count = state.get("revision_count", 0)
     update: dict[str, Any] = {
@@ -243,6 +301,9 @@ def reviewer_node(state: AgentState) -> dict[str, Any]:
 def final_node(state: AgentState) -> dict[str, Any]:
     llm = get_llm()
     analysis = state.get("analysis", "")
+    # No default PASS: a missing/invalid review outcome must surface as
+    # REVIEW_ERROR in the report path as well.
+    review, review_reason = resolve_review_outcome(state)
     if llm is None:
         tool_summary = "\n".join(
             f"- {rec['tool']} -> {rec['status']}" for rec in state.get("tool_calls") or []
@@ -250,7 +311,7 @@ def final_node(state: AgentState) -> dict[str, Any]:
         report = (
             f"## Analysis\n{analysis}\n\n"
             f"## Tool calls\n{tool_summary or 'None'}\n\n"
-            f"Review: {state.get('review', 'PASS')} - {state.get('review_reason', '')}"
+            f"Review: {review} - {review_reason}"
         )
         return {"final_report": report}
 
@@ -262,8 +323,8 @@ def final_node(state: AgentState) -> dict[str, Any]:
                         question=state["question"],
                         profile=state["profile"],
                         analysis=analysis,
-                        review=state.get("review", "PASS"),
-                        review_reason=state.get("review_reason", ""),
+                        review=review,
+                        review_reason=review_reason,
                     )
                 ),
                 HumanMessage(content="Write the final report."),
@@ -278,11 +339,18 @@ def final_node(state: AgentState) -> dict[str, Any]:
 def should_continue(state: AgentState) -> str:
     messages = state.get("messages") or []
     if messages and getattr(messages[-1], "tool_calls", None):
+        # Anti-infinite-loop guard: once the tool call cap is reached, stop
+        # executing tools and force review even if the analyst asks for more.
+        if len(state.get("tool_calls") or []) >= state.get("max_tool_calls", get_max_tool_calls()):
+            return "reviewer"
         return "tools"
     return "reviewer"
 
 
 def route_after_review(state: AgentState) -> str:
-    if state.get("review") == "REVISE" and state.get("revision_count", 0) <= state.get("max_revisions", get_max_revisions()):
+    # REVISE loops back only while revision_count < max_revisions; PASS and
+    # REVIEW_ERROR (reviewer failure) both terminate at final — a failed
+    # reviewer can never produce PASS and never loops forever.
+    if state.get("review") == "REVISE" and state.get("revision_count", 0) < state.get("max_revisions", get_max_revisions()):
         return "analyst"
     return "final"

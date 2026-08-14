@@ -101,6 +101,10 @@ export default function Home() {
                 args: event.args,
                 status: event.status,
                 result: event.result,
+                call_id: event.call_id,
+                sequence: event.sequence,
+                duration_ms: event.duration_ms,
+                error: event.error,
               },
             ]);
             setLiveStatus(`${event.tool} · ${event.status === "success" ? "成功" : "失败"}`);
@@ -244,7 +248,7 @@ export default function Home() {
               {activeTab === "report" && (
                 <FinalReport
                   report={result?.final_report ?? ""}
-                  review={result?.review ?? "PASS"}
+                  review={result?.review ?? "REVIEW_ERROR"}
                   reviewReason={result?.review_reason ?? ""}
                 />
               )}

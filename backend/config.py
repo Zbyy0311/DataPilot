@@ -65,6 +65,22 @@ def get_max_revisions() -> int:
         return 2
 
 
+def get_max_tool_calls() -> int:
+    """Hard cap on tool executions per analysis run (anti-infinite-loop guard)."""
+    try:
+        return int(os.getenv("DATAPILOT_MAX_TOOL_CALLS", "20"))
+    except ValueError:
+        return 20
+
+
+def get_max_iterations() -> int:
+    """LangGraph recursion limit (super-steps) per invocation; hard backstop."""
+    try:
+        return int(os.getenv("DATAPILOT_MAX_ITERATIONS", "50"))
+    except ValueError:
+        return 50
+
+
 def get_mock_llm_enabled() -> bool:
     """Whether to use the deterministic mock LLM (demo/CI mode)."""
     return os.getenv("DATAPILOT_MOCK_LLM", "").strip().lower() in {"1", "true", "yes", "on"}

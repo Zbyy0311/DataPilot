@@ -95,7 +95,7 @@ def test_route_after_review_allows_revise_until_max():
 
 def test_run_agent_with_fake_llm(sample_dataset, monkeypatch):
     fake_llm = FakeLLM(sample_dataset)
-    monkeypatch.setattr(nodes, "get_llm", lambda: fake_llm)
+    monkeypatch.setattr(nodes, "get_llm", lambda run_id=None: fake_llm)
     result = run_agent("What are sales by region?", sample_dataset)
     assert result["review"] == "PASS"
     assert result["final_report"]
