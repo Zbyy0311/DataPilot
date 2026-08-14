@@ -2,8 +2,10 @@
 
 V1.1: the graph is compiled with an ``InMemorySaver`` checkpointer and runs are
 keyed by ``thread_id``, so every super-step is checkpointed and an interrupted
-run can be resumed from its last checkpoint. ``run_id`` (defaults to the thread
-id) scopes per-run state such as the mock LLM's reviewer counters.
+run can be resumed from its last checkpoint. ``run_id`` is generated fresh for
+every fresh run (never derived from ``thread_id``) and scopes per-run state
+such as the mock LLM's reviewer counters; resume keeps the checkpoint's
+original run_id.
 """
 from __future__ import annotations
 
