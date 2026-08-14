@@ -1,0 +1,128 @@
+"""End-to-end API tests for DataPilot upload and analyze flow."""
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+import backend.agent.nodes as nodes
+from backend.agent.nodes import ReviewVerdict
+from backend.data.store import store
+from backend.main import app
+
+
+class FakeLLM:
+    """A small scripted LLM that exercises the analyst↔tools loop over HTTP."""
+
+    def __init__(self, dataset_id: str):
+        self.dataset_id = dataset_id
+        self.analyst_calls = 0
+
+    def invoke(self, messages):
+        text = "\n".join(
+            getattr(message, "content", "") or "" for message in messages
+        )
+        if "Profile this dataset" in text:
+            return AIMessage(content="Dataset profile summary")
+        if "Create the plan" in text:
+            return AIMessage(content="1. Inspect dataset\n2. Summarize")
+        if "Write the final report" in text:
+            return AIMessage(content="Final report generated")
+        if "reviewer" in text.lower() or "evaluate" in text.lower():
+            return ReviewVerdict(verdict="PASS", reason="Analysis is sufficient")
+
+        self.analyst_calls += 1
+        if self.analyst_calls == 1:
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "inspect_dataset",
+                        "args": {"dataset_id": self.dataset_id, "max_rows": 5},
+                        "id": "call_1",
+                        "type": "tool_call",
+                    }
+                ],
+            )
+        return AIMessage(content="The dataset shows expected patterns.")
+
+    def with_structured_output(self, schema):
+        return self
+
+    def bind_tools(self, tools):
+        return self
+
+
+@pytest.fixture()
+def client():
+    store._datasets.clear()
+    test_client = TestClient(app)
+    yield test_client
+    test_client.close()
+    store._datasets.clear()
+
+
+def test_upload_and_analyze_end_to_end(client, monkeypatch):
+    csv_bytes = b"region,sales\nEast,10\nWest,20\n"
+    upload = client.post(
+        "/api/datasets/upload",
+        files={"file": ("sample.csv", csv_bytes, "text/csv")},
+    )
+    assert upload.status_code == 200
+    payload = upload.json()
+    dataset_id = payload["dataset_id"]
+    assert payload["row_count"] == 2
+
+    fake_llm = FakeLLM(dataset_id)
+    monkeypatch.setattr(nodes, "get_llm", lambda: fake_llm)
+
+    response = client.post(
+        "/api/analyze",
+        json={"question": "What are sales by region?", "dataset_id": dataset_id},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["final_report"]
+    assert data["review"] == "PASS"
+    assert any(record["tool"] == "inspect_dataset" for record in data["tool_calls"])
+
+
+def test_analyze_stream_emits_sse_events(client, monkeypatch):
+    csv_bytes = b"region,sales\nEast,10\nWest,20\n"
+    upload = client.post(
+        "/api/datasets/upload",
+        files={"file": ("sample.csv", csv_bytes, "text/csv")},
+    )
+    dataset_id = upload.json()["dataset_id"]
+
+    fake_llm = FakeLLM(dataset_id)
+    monkeypatch.setattr(nodes, "get_llm", lambda: fake_llm)
+
+    response = client.post(
+        "/api/analyze/stream",
+        json={"question": "What are sales by region?", "dataset_id": dataset_id},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+    events = []
+    for line in response.iter_lines():
+        if line.startswith("data: "):
+            events.append(json.loads(line[len("data: "):]))
+
+    assert any(event["type"] == "tool_call" and event["tool"] == "inspect_dataset" for event in events)
+    assert any(event["type"] == "review" and event["review"] == "PASS" for event in events)
+
+    done_events = [event for event in events if event["type"] == "done"]
+    assert len(done_events) == 1
+    payload = done_events[0]["payload"]
+    assert payload["final_report"]
+    assert any(record["tool"] == "inspect_dataset" for record in payload["tool_calls"])
+    assert not any(event["type"] == "error" for event in events)
+
+    # Streamed tool_call events must match the final payload exactly (no duplicates).
+    streamed = [event for event in events if event["type"] == "tool_call"]
+    assert [event["tool"] for event in streamed] == [
+        record["tool"] for record in payload["tool_calls"]
+    ]
+    assert len(streamed) == len(payload["tool_calls"])

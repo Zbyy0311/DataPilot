@@ -1,0 +1,11 @@
+region,category,sales,month
+East,A,120,2024-01
+East,B,210,2024-01
+West,A,95,2024-01
+West,B,310,2024-01
+North,A,140,2024-01
+East,A,160,2024-02
+East,B,220,2024-02
+West,A,115,2024-02
+West,B,330,2024-02
+North,A,155,2024-02

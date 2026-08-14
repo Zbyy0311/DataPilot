@@ -1,0 +1,145 @@
+"""FastAPI application for DataPilot."""
+from __future__ import annotations
+
+import json
+from typing import Any, Iterator
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+
+from .agent.graph import run_agent, stream_agent
+from .config import get_cors_origins
+from .data.store import DatasetNotFoundError, store
+from .schemas import AnalyzeRequest, AnalyzeResponse, DatasetPreview, HealthResponse, ToolCallRecord
+
+app = FastAPI(title="DataPilot API", version="0.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health", response_model=HealthResponse)
+def health() -> HealthResponse:
+    return HealthResponse(status="ok", datasets=store.list_count())
+
+
+@app.post("/api/datasets/upload", response_model=DatasetPreview)
+async def upload_dataset(file: UploadFile = File(...)) -> DatasetPreview:
+    try:
+        dataset = store.upload(file.filename or "upload.csv", file.file)
+    except Exception as exc:  # noqa: BLE001 - file parsing errors are client errors
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return store.preview(dataset.dataset_id, limit=50)
+
+
+@app.get("/api/datasets/{dataset_id}", response_model=DatasetPreview)
+def get_dataset(dataset_id: str) -> DatasetPreview:
+    try:
+        return store.preview(dataset_id, limit=50)
+    except DatasetNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def build_analyze_response(question: str, dataset_id: str, result: dict[str, Any]) -> AnalyzeResponse:
+    """Assemble the API response from a finished agent state."""
+    tool_calls = [ToolCallRecord(**rec) for rec in result.get("tool_calls", [])]
+    chart_options: list[dict[str, Any]] = []
+    table: dict[str, Any] | None = None
+    for rec in tool_calls:
+        if rec.tool == "create_chart" and rec.status == "success" and isinstance(rec.result, dict):
+            chart_options.append(rec.result)
+        if rec.tool == "query_dataset" and rec.status == "success" and isinstance(rec.result, dict) and table is None:
+            table = {
+                "columns": rec.result.get("columns", []),
+                "rows": rec.result.get("rows", []),
+            }
+
+    return AnalyzeResponse(
+        question=question,
+        dataset_id=dataset_id,
+        profile=result.get("profile", ""),
+        plan=result.get("plan", ""),
+        analysis=result.get("analysis", ""),
+        review=result.get("review", "PASS"),
+        review_reason=result.get("review_reason", ""),
+        final_report=result.get("final_report", ""),
+        tool_calls=tool_calls,
+        chart_options=chart_options,
+        table=table,
+    )
+
+
+@app.post("/api/analyze", response_model=AnalyzeResponse)
+def analyze(req: AnalyzeRequest) -> AnalyzeResponse:
+    try:
+        result = run_agent(req.question, req.dataset_id)
+    except DatasetNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - return a readable API error
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {exc}") from exc
+    return build_analyze_response(req.question, req.dataset_id, result)
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+
+
+def _analyze_events(question: str, dataset_id: str) -> Iterator[str]:
+    """Run the agent and stream SSE events: tool_call / review / done / error.
+
+    Each node update is accumulated (the state schema has no reducers, so node
+    returns are full values for the keys they touch).
+    """
+    state: dict[str, Any] = {}
+    emitted_tool_calls = 0
+    try:
+        for chunk in stream_agent(question, dataset_id):
+            for node_name, update in chunk.items():
+                state.update(update)
+                if node_name == "tools":
+                    # The tools node returns the full accumulated list (no
+                    # reducers in the state schema), so only emit NEW records.
+                    records = update.get("tool_calls", [])
+                    for rec in records[emitted_tool_calls:]:
+                        yield _sse(
+                            {
+                                "type": "tool_call",
+                                "tool": rec["tool"],
+                                "args": rec.get("args", {}),
+                                "status": rec.get("status", "success"),
+                                "result": rec.get("result"),
+                            }
+                        )
+                    emitted_tool_calls = len(records)
+                elif node_name == "reviewer":
+                    yield _sse(
+                        {
+                            "type": "review",
+                            "review": update.get("review", "PASS"),
+                            "reason": update.get("review_reason", ""),
+                        }
+                    )
+    except DatasetNotFoundError as exc:
+        yield _sse({"type": "error", "message": str(exc)})
+        return
+    except Exception as exc:  # noqa: BLE001 - stream must not die silently
+        yield _sse({"type": "error", "message": f"Analysis failed: {exc}"})
+        return
+
+    payload = build_analyze_response(question, dataset_id, state)
+    yield _sse({"type": "done", "payload": payload.model_dump(mode="json")})
+
+
+@app.post("/api/analyze/stream")
+def analyze_stream(req: AnalyzeRequest) -> StreamingResponse:
+    return StreamingResponse(
+        _analyze_events(req.question, req.dataset_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
