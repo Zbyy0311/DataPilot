@@ -74,7 +74,11 @@ def build_graph():
 
 
 def _initial_state(question: str, dataset_id: str, thread_id: str | None = None) -> dict:
-    run_id = thread_id or uuid.uuid4().hex
+    # run_id is ALWAYS fresh per fresh run: it scopes per-run state (e.g. the
+    # mock LLM's reviewer counters), so reusing a thread_id for a new analysis
+    # must never inherit state from the previous run. Resume keeps the
+    # checkpoint's original run_id untouched (it lives in the state).
+    run_id = uuid.uuid4().hex
     return {
         "question": question,
         "dataset_id": dataset_id,

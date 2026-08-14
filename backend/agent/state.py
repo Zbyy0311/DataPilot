@@ -12,9 +12,10 @@ ReviewOutcome = Literal["PASS", "REVISE", "REVIEW_ERROR"]
 class AgentState(TypedDict, total=False):
     question: str
     dataset_id: str
-    # Unique id per analysis run; scopes per-run state (e.g. mock LLM counters)
-    # and is the default checkpointer thread id.
+    # Fresh per run (never reused): scopes per-run state such as mock LLM
+    # reviewer counters. Resume keeps the checkpoint's original run_id.
     run_id: str
+    # Checkpointer thread id; may be shared by consecutive fresh runs.
     thread_id: str
     profile: str
     plan: str

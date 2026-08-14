@@ -248,7 +248,7 @@ export default function Home() {
               {activeTab === "report" && (
                 <FinalReport
                   report={result?.final_report ?? ""}
-                  review={result?.review ?? "PASS"}
+                  review={result?.review ?? "REVIEW_ERROR"}
                   reviewReason={result?.review_reason ?? ""}
                 />
               )}

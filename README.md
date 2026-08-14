@@ -67,6 +67,11 @@ reason; a conditional edge sends `REVISE` back to the analyst while
 | `REVISE` | Feedback sent back to the analyst (bounded by `max_revisions`). |
 | `REVIEW_ERROR` | Reviewer LLM unavailable, structured output failed, or verdict malformed. The workflow still finishes, but the report is **not** marked as reviewed — the agent never fails open into `PASS`. |
 
+`PASS` is never a fallback anywhere: `AnalyzeResponse.review` has no default,
+and every serialization boundary (API response, SSE `review` event, final
+report) resolves a missing or invalid outcome to `REVIEW_ERROR` with an
+explanatory reason. Only an explicit reviewer `PASS` serializes as `PASS`.
+
 Implementation note: the profile stage is registered in LangGraph as the node
 `profile_dataset` because LangGraph (>= 0.2) forbids node names that collide with
 state keys (the state key is `profile`).
@@ -85,19 +90,31 @@ state keys (the state key is `profile`).
 - **Mock LLM state isolation.** The deterministic demo LLM is a process-wide
   singleton but holds no global script counters: the analyst script step is
   derived from the conversation history and reviewer counters are scoped per
-  `run_id`. Consecutive or interleaved runs never pollute each other.
+  `run_id`. `run_id` is generated **fresh for every fresh run** (it never
+  equals a reused `thread_id`), so consecutive or interleaved runs — including
+  consecutive fresh runs on the same `thread_id` — never pollute each other.
 
 ## Checkpoint / resume (V1.1)
 
 Every run is checkpointed after each super-step by an in-process
-`InMemorySaver` (the version locked in `requirements.txt`). A run is identified
-by its `thread_id`:
+`InMemorySaver` (the version locked in `requirements.txt`). Checkpoints are
+keyed by `thread_id`; `run_id` is a separate, always-fresh per-run id that
+scopes per-run state (e.g. mock reviewer counters) and is preserved untouched
+across a resume:
 
 - `POST /api/analyze` / `POST /api/analyze/stream` accept an optional
   `thread_id` in the request body. Without one, a fresh thread id is generated
   and returned in the response.
 - If the thread already holds an *unfinished* checkpoint, the request resumes
   the run from that checkpoint instead of starting over.
+- A resume is only accepted when the request's `question` and `dataset_id`
+  **match the checkpoint's canonical values**. A mismatch on an unfinished
+  thread is rejected with `409 THREAD_INPUT_MISMATCH` (HTTP: JSON detail with
+  `code: "THREAD_INPUT_MISMATCH"`; SSE: an `error` event with the same code) —
+  the old run is never resumed while echoing the new request's metadata.
+- A *completed* thread receiving a new request starts a **fresh run** on the
+  same `thread_id` (new `run_id`, no inherited state) in both the REST and
+  stream paths.
 - `GET /api/threads/{thread_id}` returns the checkpoint snapshot:
   `{thread_id, completed, next_nodes, state}` (404 when the thread never ran).
 - `POST /api/threads/{thread_id}/resume` resumes an interrupted thread from its
@@ -160,7 +177,10 @@ python -m backend.eval.run_eval
 # 5/5 scenarios passed
 ```
 
-The suite is also executed by `pytest` via `backend/tests/test_eval.py`.
+The suite is also executed by `pytest` via `backend/tests/test_eval.py`. Eval
+runs are reproducible: counter-based reviewer behavior is instantiated **fresh
+per scenario run**, so calling `run_eval()` twice in the same process yields
+identical, all-green results.
 
 ## Repository layout
 

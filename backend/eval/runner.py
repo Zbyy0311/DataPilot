@@ -100,7 +100,9 @@ def run_scenario(scenario: Scenario) -> ScenarioResult:
     original_get_llm = nodes.get_llm
     result: dict[str, Any] | None = None
     try:
-        llm = ScriptedLLM(dataset.dataset_id, scenario.analyst, scenario.reviewer)
+        # Fresh reviewer per run: counter-based reviewers (REVISE once, then
+        # PASS) must not leak state across scenarios or across run_eval() calls.
+        llm = ScriptedLLM(dataset.dataset_id, scenario.analyst, scenario.reviewer_factory())
         nodes.get_llm = lambda run_id=None: llm
         result = run_agent(scenario.question, dataset.dataset_id)
     except Exception as exc:  # noqa: BLE001 - a crashing run is a failed scenario

@@ -217,6 +217,31 @@ class ReviewVerdict(BaseModel):
     reason: str = Field(description="Reason for the review decision")
 
 
+VALID_REVIEW_OUTCOMES = {"PASS", "REVISE", "REVIEW_ERROR"}
+
+
+def resolve_review_outcome(state: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(review, reason)`` from agent state — never defaulting to PASS.
+
+    Serialization-boundary guard (V1.1 remediation): a missing or invalid
+    review outcome resolves to REVIEW_ERROR with an explanatory reason. Only an
+    explicit PASS in the state may serialize as PASS.
+    """
+    review = state.get("review")
+    reason = state.get("review_reason") or ""
+    if review in VALID_REVIEW_OUTCOMES:
+        if review == "REVIEW_ERROR" and not reason:
+            reason = "No review reason recorded; no PASS is issued without review."
+        return review, reason
+    if review is None:
+        return "REVIEW_ERROR", reason or "Review outcome missing from agent state; no PASS is issued."
+    if reason:
+        return "REVIEW_ERROR", (
+            f"Invalid review outcome {review!r}; no PASS is issued. Original reason: {reason}"
+        )
+    return "REVIEW_ERROR", f"Invalid review outcome {review!r}; no PASS is issued."
+
+
 def reviewer_node(state: AgentState) -> dict[str, Any]:
     llm = get_llm(state.get("run_id"))
     if llm is None:
@@ -245,8 +270,11 @@ def reviewer_node(state: AgentState) -> dict[str, Any]:
             review = verdict.verdict
             reason = verdict.reason
         if review not in {"PASS", "REVISE"}:
+            raw_verdict = review
             review = "REVIEW_ERROR"
-            reason = f"Invalid reviewer verdict {review!r}; no PASS is issued on malformed output."
+            reason = (
+                f"Invalid reviewer verdict {raw_verdict!r}; no PASS is issued on malformed output."
+            )
     except Exception as exc:  # noqa: BLE001 - reviewer failure must never fail open
         review = "REVIEW_ERROR"
         reason = f"Reviewer LLM call failed ({exc}); no PASS is issued on reviewer failure."
@@ -273,6 +301,9 @@ def reviewer_node(state: AgentState) -> dict[str, Any]:
 def final_node(state: AgentState) -> dict[str, Any]:
     llm = get_llm()
     analysis = state.get("analysis", "")
+    # No default PASS: a missing/invalid review outcome must surface as
+    # REVIEW_ERROR in the report path as well.
+    review, review_reason = resolve_review_outcome(state)
     if llm is None:
         tool_summary = "\n".join(
             f"- {rec['tool']} -> {rec['status']}" for rec in state.get("tool_calls") or []
@@ -280,7 +311,7 @@ def final_node(state: AgentState) -> dict[str, Any]:
         report = (
             f"## Analysis\n{analysis}\n\n"
             f"## Tool calls\n{tool_summary or 'None'}\n\n"
-            f"Review: {state.get('review', 'PASS')} - {state.get('review_reason', '')}"
+            f"Review: {review} - {review_reason}"
         )
         return {"final_report": report}
 
@@ -292,8 +323,8 @@ def final_node(state: AgentState) -> dict[str, Any]:
                         question=state["question"],
                         profile=state["profile"],
                         analysis=analysis,
-                        review=state.get("review", "PASS"),
-                        review_reason=state.get("review_reason", ""),
+                        review=review,
+                        review_reason=review_reason,
                     )
                 ),
                 HumanMessage(content="Write the final report."),

@@ -46,7 +46,9 @@ class AnalyzeResponse(BaseModel):
     profile: str
     plan: str
     analysis: str
-    review: Literal["PASS", "REVISE", "REVIEW_ERROR"] = "PASS"
+    # Required and explicit: there is NO default. A missing outcome must be
+    # serialized as REVIEW_ERROR by the caller, never invented as PASS.
+    review: Literal["PASS", "REVISE", "REVIEW_ERROR"]
     review_reason: str = ""
     final_report: str
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)

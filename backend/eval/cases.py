@@ -280,13 +280,18 @@ def _s5_checks(result: dict[str, Any], df: pd.DataFrame) -> list[str]:
 
 @dataclass
 class Scenario:
-    """One eval scenario: dataset + question + scripted LLM + checks."""
+    """One eval scenario: dataset + question + scripted LLM + checks.
+
+    ``reviewer_factory`` is called ONCE PER SCENARIO RUN: reviewers that keep
+    call counters (e.g. "REVISE once, then PASS") must get fresh state on every
+    run so that consecutive ``run_eval()`` calls in one process are identical.
+    """
 
     name: str
     question: str
     df: pd.DataFrame
     analyst: Callable[[list[Any], str], AIMessage]
-    reviewer: Callable[[str], dict[str, str]]
+    reviewer_factory: Callable[[], Callable[[str], dict[str, str]]]
     checks: list[Callable[[dict[str, Any], pd.DataFrame], list[str]]] = field(default_factory=list)
 
 
@@ -296,7 +301,7 @@ ALL_SCENARIOS: list[Scenario] = [
         question="What are total sales by region?",
         df=_sales_df(),
         analyst=_s1_analyst,
-        reviewer=_s1_reviewer,
+        reviewer_factory=lambda: _s1_reviewer,
         checks=[_s1_checks],
     ),
     Scenario(
@@ -304,7 +309,7 @@ ALL_SCENARIOS: list[Scenario] = [
         question="What are sales by region? Include a chart.",
         df=_sales_df(),
         analyst=_s2_analyst,
-        reviewer=_s2_reviewer_factory(),
+        reviewer_factory=_s2_reviewer_factory,
         checks=[_s2_checks],
     ),
     Scenario(
@@ -312,7 +317,7 @@ ALL_SCENARIOS: list[Scenario] = [
         question="Which region has the highest sales?",
         df=_sales_df(),
         analyst=_s3_analyst,
-        reviewer=_s3_reviewer_factory(),
+        reviewer_factory=_s3_reviewer_factory,
         checks=[_s3_checks],
     ),
     Scenario(
@@ -320,7 +325,7 @@ ALL_SCENARIOS: list[Scenario] = [
         question="Which region has the highest sales?",
         df=_sales_df(),
         analyst=_s4_analyst,
-        reviewer=_s4_reviewer,
+        reviewer_factory=lambda: _s4_reviewer,
         checks=[_s4_checks],
     ),
     Scenario(
@@ -328,7 +333,7 @@ ALL_SCENARIOS: list[Scenario] = [
         question="What are total sales by region?",
         df=_sales_df(),
         analyst=_s5_analyst,
-        reviewer=_s5_reviewer,
+        reviewer_factory=lambda: _s5_reviewer,
         checks=[_s5_checks],
     ),
 ]

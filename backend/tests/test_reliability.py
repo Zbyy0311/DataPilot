@@ -274,3 +274,38 @@ def test_unknown_thread_has_no_snapshot_and_cannot_resume():
     assert get_thread_snapshot("does-not-exist") is None
     with pytest.raises(Exception):
         resume_agent("does-not-exist")
+
+
+# ---------------------------------------------------------------------------
+# MEDIUM-2: thread_id and run_id are separate
+# ---------------------------------------------------------------------------
+
+def test_fresh_runs_on_same_thread_get_new_run_ids(sample_dataset, monkeypatch):
+    """run_id is per-run state scope: reusing a thread_id for a new analysis
+    must generate a fresh run_id instead of inheriting the previous one."""
+    monkeypatch.setattr(nodes, "get_llm", lambda run_id=None: CrashingLLM(sample_dataset))
+
+    result1 = run_agent("What are sales by region?", sample_dataset, thread_id="shared-thread")
+    result2 = run_agent("What are sales by region?", sample_dataset, thread_id="shared-thread")
+
+    assert result1["thread_id"] == result2["thread_id"] == "shared-thread"
+    assert result1["run_id"] != result2["run_id"]
+
+
+def test_resume_keeps_checkpoint_run_id(sample_dataset, monkeypatch):
+    """Resume must continue the original run's identity (run_id), not mint a
+    new one: mock reviewer state keyed by run_id stays coherent across resume."""
+    llm = CrashingLLM(sample_dataset)
+    monkeypatch.setattr(nodes, "get_llm", lambda run_id=None: llm)
+
+    with pytest.raises(FatalInterrupt):
+        run_agent("What are sales by region?", sample_dataset, thread_id="thread-runid")
+
+    snapshot = get_thread_snapshot("thread-runid")
+    assert snapshot is not None
+    original_run_id = snapshot["state"]["run_id"]
+    assert original_run_id
+
+    llm.crash_on_call = None
+    result = resume_agent("thread-runid")
+    assert result["run_id"] == original_run_id

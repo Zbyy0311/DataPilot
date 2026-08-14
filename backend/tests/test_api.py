@@ -275,3 +275,140 @@ def test_resume_endpoint_completes_interrupted_run(client, monkeypatch):
     assert len(payload["tool_calls"]) >= 2
 
     assert client.get("/api/threads/api-thread-crash").json()["completed"] is True
+
+
+def _upload_csv(client) -> str:
+    csv_bytes = b"region,sales\nEast,10\nWest,20\n"
+    upload = client.post(
+        "/api/datasets/upload",
+        files={"file": ("sample.csv", csv_bytes, "text/csv")},
+    )
+    return upload.json()["dataset_id"]
+
+
+def _crash_thread(client, monkeypatch, thread_id: str, question: str = "What are sales by region?"):
+    """Create an unfinished thread by crashing the run mid-way."""
+    dataset_id = _upload_csv(client)
+    llm = CrashingFakeLLM(dataset_id)
+    monkeypatch.setattr(nodes, "get_llm", lambda run_id=None: llm)
+    with pytest.raises(FatalInterrupt):
+        client.post(
+            "/api/analyze",
+            json={"question": question, "dataset_id": dataset_id, "thread_id": thread_id},
+        )
+    return llm, dataset_id
+
+
+def test_resume_rejects_mismatched_question(client, monkeypatch):
+    llm, dataset_id = _crash_thread(client, monkeypatch, "mismatch-q")
+
+    # Different question on the unfinished thread: explicit 409, no resume.
+    response = client.post(
+        "/api/analyze",
+        json={
+            "question": "A completely different question",
+            "dataset_id": dataset_id,
+            "thread_id": "mismatch-q",
+        },
+    )
+    assert response.status_code == 409
+    body = response.json()
+    assert body["detail"]["code"] == "THREAD_INPUT_MISMATCH"
+    assert "mismatch-q" in body["detail"]["message"]
+
+    # The checkpoint is untouched by the rejected request.
+    snapshot = client.get("/api/threads/mismatch-q").json()
+    assert snapshot["completed"] is False
+    assert snapshot["state"]["question"] == "What are sales by region?"
+
+    # Matching inputs still resume and complete.
+    llm.crash_on_call = None
+    ok = client.post(
+        "/api/analyze",
+        json={"question": "What are sales by region?", "dataset_id": dataset_id, "thread_id": "mismatch-q"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["review"] == "PASS"
+    # Response metadata is the checkpoint's canonical input, not a swapped one.
+    assert ok.json()["question"] == "What are sales by region?"
+    assert ok.json()["dataset_id"] == dataset_id
+
+
+def test_resume_rejects_mismatched_dataset_id(client, monkeypatch):
+    llm, dataset_id = _crash_thread(client, monkeypatch, "mismatch-ds")
+    other_dataset = _upload_csv(client)
+
+    response = client.post(
+        "/api/analyze",
+        json={
+            "question": "What are sales by region?",
+            "dataset_id": other_dataset,
+            "thread_id": "mismatch-ds",
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "THREAD_INPUT_MISMATCH"
+
+
+def test_stream_resume_rejects_mismatched_input(client, monkeypatch):
+    llm, dataset_id = _crash_thread(client, monkeypatch, "mismatch-stream")
+
+    response = client.post(
+        "/api/analyze/stream",
+        json={
+            "question": "Different question for the stream",
+            "dataset_id": dataset_id,
+            "thread_id": "mismatch-stream",
+        },
+    )
+    events = []
+    for line in response.iter_lines():
+        if line.startswith("data: "):
+            events.append(json.loads(line[len("data: "):]))
+
+    errors = [e for e in events if e["type"] == "error"]
+    assert len(errors) == 1
+    assert errors[0]["code"] == "THREAD_INPUT_MISMATCH"
+    # No done event, no tool events: the old run was NOT resumed.
+    assert not any(e["type"] == "done" for e in events)
+    assert not any(e["type"] == "tool_call" for e in events)
+
+    # Matching inputs stream-resume and complete with canonical metadata.
+    llm.crash_on_call = None
+    ok = client.post(
+        "/api/analyze/stream",
+        json={"question": "What are sales by region?", "dataset_id": dataset_id, "thread_id": "mismatch-stream"},
+    )
+    ok_events = []
+    for line in ok.iter_lines():
+        if line.startswith("data: "):
+            ok_events.append(json.loads(line[len("data: "):]))
+    done = [e for e in ok_events if e["type"] == "done"]
+    assert len(done) == 1
+    assert done[0]["payload"]["question"] == "What are sales by region?"
+    assert done[0]["payload"]["review"] == "PASS"
+
+
+def test_stream_on_completed_thread_restarts_fresh(client, monkeypatch):
+    """A completed thread with a NEW question must start a fresh run in the
+    stream path too (consistent with /api/analyze), not replay the old state."""
+    dataset_id = _upload_csv(client)
+    fake_llm = FakeLLM(dataset_id)
+    monkeypatch.setattr(nodes, "get_llm", lambda run_id=None: fake_llm)
+
+    client.post(
+        "/api/analyze",
+        json={"question": "first question", "dataset_id": dataset_id, "thread_id": "completed-restart"},
+    )
+    response = client.post(
+        "/api/analyze/stream",
+        json={"question": "second question", "dataset_id": dataset_id, "thread_id": "completed-restart"},
+    )
+    events = []
+    for line in response.iter_lines():
+        if line.startswith("data: "):
+            events.append(json.loads(line[len("data: "):]))
+    done = [e for e in events if e["type"] == "done"]
+    assert len(done) == 1
+    assert done[0]["payload"]["question"] == "second question"
+    assert done[0]["payload"]["review"] == "PASS"

@@ -114,3 +114,22 @@ def test_mock_run_scoped_state_isolated_between_threads(sample_dataset, monkeypa
     ]
     assert result1["revision_count"] == 1
     assert result2["revision_count"] == 1
+
+
+def test_same_thread_id_consecutive_mock_runs_are_independent(sample_dataset, monkeypatch):
+    """MEDIUM-2 regression: reusing a completed thread_id for a new fresh run
+    must not inherit the previous run's mock reviewer state (run_id is fresh
+    per fresh run). Both runs must REVISE once and converge to PASS."""
+    monkeypatch.setattr(nodes, "get_llm", get_mock_llm)
+
+    result1 = run_agent("What are sales by region?", sample_dataset, thread_id="mock-reuse")
+    result2 = run_agent("What are sales by region?", sample_dataset, thread_id="mock-reuse")
+
+    assert result1["run_id"] != result2["run_id"]
+    assert result1["revision_count"] == 1
+    assert result2["revision_count"] == 1
+    assert result1["review"] == "PASS"
+    assert result2["review"] == "PASS"
+    assert [rec["tool"] for rec in result1["tool_calls"]] == [
+        rec["tool"] for rec in result2["tool_calls"]
+    ]

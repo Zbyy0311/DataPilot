@@ -16,6 +16,7 @@ from .agent.graph import (
     stream_agent,
     stream_resume_agent,
 )
+from .agent.nodes import resolve_review_outcome
 from .config import get_cors_origins
 from .data.store import DatasetNotFoundError, store
 from .schemas import (
@@ -63,7 +64,11 @@ def get_dataset(dataset_id: str) -> DatasetPreview:
 def build_analyze_response(
     question: str, dataset_id: str, result: dict[str, Any], thread_id: str | None = None
 ) -> AnalyzeResponse:
-    """Assemble the API response from a finished agent state."""
+    """Assemble the API response from a finished agent state.
+
+    Review outcome is resolved through ``resolve_review_outcome``: a missing or
+    invalid outcome serializes as REVIEW_ERROR, never as a default PASS.
+    """
     tool_calls = [ToolCallRecord(**rec) for rec in result.get("tool_calls", [])]
     chart_options: list[dict[str, Any]] = []
     table: dict[str, Any] | None = None
@@ -76,6 +81,7 @@ def build_analyze_response(
                 "rows": rec.result.get("rows", []),
             }
 
+    review, review_reason = resolve_review_outcome(result)
     return AnalyzeResponse(
         question=question,
         dataset_id=dataset_id,
@@ -83,12 +89,40 @@ def build_analyze_response(
         profile=result.get("profile", ""),
         plan=result.get("plan", ""),
         analysis=result.get("analysis", ""),
-        review=result.get("review", "PASS"),
-        review_reason=result.get("review_reason", ""),
+        review=review,
+        review_reason=review_reason,
         final_report=result.get("final_report", ""),
         tool_calls=tool_calls,
         chart_options=chart_options,
         table=table,
+    )
+
+
+def _thread_input_mismatch(thread_id: str, snapshot: dict[str, Any], question: str, dataset_id: str) -> bool:
+    """True when resuming would silently swap the request metadata for the old run's.
+
+    Only unfinished threads are checked: completed threads are restarted fresh
+    by /api/analyze and may legitimately receive new inputs.
+    """
+    if snapshot["completed"]:
+        return False
+    checkpoint_question = snapshot["state"].get("question")
+    checkpoint_dataset = snapshot["state"].get("dataset_id")
+    return checkpoint_question != question or checkpoint_dataset != dataset_id
+
+
+def _mismatch_error(thread_id: str, snapshot: dict[str, Any]) -> HTTPException:
+    state = snapshot["state"]
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "THREAD_INPUT_MISMATCH",
+            "message": (
+                f"Thread {thread_id!r} has an unfinished checkpoint for question "
+                f"{state.get('question')!r} / dataset {state.get('dataset_id')!r}; "
+                "resume requires the same question and dataset_id."
+            ),
+        },
     )
 
 
@@ -98,12 +132,18 @@ def analyze(req: AnalyzeRequest) -> AnalyzeResponse:
     try:
         snapshot = get_thread_snapshot(thread_id) if req.thread_id else None
         if snapshot is not None and not snapshot["completed"]:
-            # The thread has an interrupted run: resume from its checkpoint.
+            # Resume only when the request matches the checkpoint's canonical
+            # inputs; otherwise reject explicitly instead of resuming the old
+            # run while echoing the new request's metadata.
+            if _thread_input_mismatch(thread_id, snapshot, req.question, req.dataset_id):
+                raise _mismatch_error(thread_id, snapshot)
             result = resume_agent(thread_id)
         else:
             result = run_agent(req.question, req.dataset_id, thread_id)
     except DatasetNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001 - return a readable API error
         raise HTTPException(status_code=500, detail=f"Analysis failed: {exc}") from exc
     return build_analyze_response(req.question, req.dataset_id, result, thread_id)
@@ -157,19 +197,32 @@ def _tool_call_event(rec: dict[str, Any]) -> str:
 def _analyze_events(question: str, dataset_id: str, thread_id: str | None) -> Iterator[str]:
     """Run the agent and stream SSE events: tool_call / review / done / error.
 
-    With an explicit ``thread_id`` that already has a checkpoint, the run
-    resumes from the checkpoint: previously executed tool calls are re-emitted
-    from the snapshot, then only the new steps are streamed.
+    With an explicit ``thread_id`` that already has an UNFINISHED checkpoint,
+    the run resumes from the checkpoint (previously executed tool calls are
+    re-emitted from the snapshot, then only the new steps are streamed). A
+    resume whose question/dataset_id does not match the checkpoint is rejected
+    with a THREAD_INPUT_MISMATCH error event. Completed threads are restarted
+    fresh, consistent with ``/api/analyze``.
     """
     state: dict[str, Any] = {}
     emitted_tool_calls = 0
     # Fresh runs still need a stable thread id so the response (and any later
     # resume) can address the checkpoint that this run created.
     thread_id = thread_id or uuid.uuid4().hex
-    resume = get_thread_snapshot(thread_id) is not None
+    snapshot = get_thread_snapshot(thread_id)
+    resume = snapshot is not None and not snapshot["completed"]
+    if resume and _thread_input_mismatch(thread_id, snapshot, question, dataset_id):
+        error = _mismatch_error(thread_id, snapshot)
+        yield _sse(
+            {
+                "type": "error",
+                "code": error.detail["code"],
+                "message": error.detail["message"],
+            }
+        )
+        return
     try:
         if resume:
-            snapshot = get_thread_snapshot(thread_id)
             assert snapshot is not None
             state.update(snapshot["state"])
             records = state.get("tool_calls") or []
@@ -192,13 +245,10 @@ def _analyze_events(question: str, dataset_id: str, thread_id: str | None) -> It
                         yield _tool_call_event(rec)
                     emitted_tool_calls = len(records)
                 elif node_name == "reviewer":
-                    yield _sse(
-                        {
-                            "type": "review",
-                            "review": update.get("review", "PASS"),
-                            "reason": update.get("review_reason", ""),
-                        }
-                    )
+                    # No default PASS: a reviewer update without a valid review
+                    # outcome serializes as REVIEW_ERROR.
+                    review, reason = resolve_review_outcome(state)
+                    yield _sse({"type": "review", "review": review, "reason": reason})
     except DatasetNotFoundError as exc:
         yield _sse({"type": "error", "message": str(exc)})
         return
