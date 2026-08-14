@@ -8,23 +8,39 @@ without any API key.
 
 This is NOT the production analyst path: the real analyst is an LLM that picks
 tools itself. The mock is explicitly opt-in and clearly labeled in the UI flow.
+
+State isolation (V1.1)
+-----------------------
+The instance is a process-wide singleton, but it holds **no global mutable
+script counters**. The analyst script step is derived functionally from the
+conversation history (count of tool results), and the reviewer's per-run call
+counter is keyed by ``run_id``. Every analysis run therefore behaves
+identically, regardless of how many runs have happened before or whether they
+are interleaved: consecutive independent runs never pollute each other.
 """
 from __future__ import annotations
 
 import re
+import threading
 from typing import Any
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 _MOCK_INSTANCE: "MockLLM | None" = None
 
 
-def get_mock_llm() -> "MockLLM":
-    """Return the shared mock LLM singleton (per process)."""
+def get_mock_llm(run_id: str | None = None) -> Any:
+    """Return the shared mock LLM singleton.
+
+    When ``run_id`` is given, returns a run-scoped wrapper whose reviewer
+    counter is isolated to that run (no cross-run state pollution).
+    """
     global _MOCK_INSTANCE
     if _MOCK_INSTANCE is None:
         _MOCK_INSTANCE = MockLLM()
-    return _MOCK_INSTANCE
+    if run_id is None:
+        return _MOCK_INSTANCE
+    return _RunScopedMock(_MOCK_INSTANCE, run_id)
 
 
 def _extract_dataset_id(messages: list[Any]) -> str:
@@ -42,12 +58,27 @@ class MockLLM:
     """A scripted, result-driven mock of the ChatOpenAI interface used by nodes."""
 
     def __init__(self) -> None:
-        self._analyst_step = 0
-        self._review_calls = 0
+        # Reviewer verdict counts per analysis run id. The analyst script is
+        # stateless (derived from the message history), so this is the only
+        # mutable script state and it is scoped per run.
+        self._review_calls: dict[str, int] = {}
+        self._lock = threading.Lock()
 
     # -- LLM interface used by the nodes -----------------------------------
 
     def invoke(self, messages: list[Any]) -> Any:
+        return self._invoke(messages, run_id="_default")
+
+    def bind_tools(self, tools: list[Any]) -> "MockLLM":
+        # The mock ignores the tool registry; it follows its own script.
+        return self
+
+    def with_structured_output(self, schema: Any) -> "MockLLM":
+        return self
+
+    # -- Script -------------------------------------------------------------
+
+    def _invoke(self, messages: list[Any], run_id: str) -> Any:
         text = "\n".join(getattr(m, "content", "") or "" for m in messages)
         if "Profile this dataset" in text:
             return AIMessage(content="Mock profile: dataset summary with 4 columns.")
@@ -66,50 +97,27 @@ class MockLLM:
         # "reviewer": the analyst also sees "Reviewer feedback: ..." messages
         # during the REVISE loop and must not be answered with a verdict dict.
         if "strict data analysis reviewer" in text.lower():
-            return self._review_verdict()
+            return self._review_verdict(run_id)
         return self._analyst_turn(messages)
 
-    def bind_tools(self, tools: list[Any]) -> "MockLLM":
-        # The mock ignores the tool registry; it follows its own script.
-        return self
-
-    def with_structured_output(self, schema: Any) -> "MockLLM":
-        return self
-
-    # -- Script -------------------------------------------------------------
-
-    def _review_verdict(self) -> dict[str, str]:
-        self._review_calls += 1
-        if self._review_calls == 1:
+    def _review_verdict(self, run_id: str) -> dict[str, str]:
+        with self._lock:
+            calls = self._review_calls.get(run_id, 0) + 1
+            self._review_calls[run_id] = calls
+        # First review of a run always asks for a chart (exercises the REVISE
+        # loop); every subsequent review of the same run passes.
+        if calls == 1:
             return {"verdict": "REVISE", "reason": "Need a chart to support the findings."}
         return {"verdict": "PASS", "reason": "Analysis is complete and supported."}
 
     def _analyst_turn(self, messages: list[Any]) -> AIMessage:
         dataset_id = _extract_dataset_id(messages)
-        # Build the tool call for the current step. The step advances only when
-        # the previous tool result has been consumed (i.e. the last message is
-        # not a ToolMessage waiting for a follow-up).
-        last = messages[-1] if messages else None
-        from langchain_core.messages import ToolMessage
+        # The script step is derived from how many tool results exist in this
+        # conversation, so the mock needs no per-run mutable counter and two
+        # consecutive runs on the same dataset never pollute each other.
+        tool_results = sum(1 for m in messages if isinstance(m, ToolMessage))
+        step = tool_results + 1
 
-        if isinstance(last, ToolMessage):
-            # A tool result just arrived: use it to decide the next step.
-            self._analyst_step += 1
-            content = last.content or ""
-            if "row_count" in content and "region" in content and self._analyst_step == 1:
-                self._analyst_step = 2  # inspected -> query
-            elif "total_sales" in content:
-                self._analyst_step = 3  # queried -> statistics
-            elif '"column": "sales"' in content:
-                self._analyst_step = 4  # statistics -> dimension values
-            elif '"column": "region"' in content and '"values"' in content:
-                self._analyst_step = 5  # dimension values -> chart
-            elif "chart_type" in content:
-                self._analyst_step = 6  # chart done -> final answer
-        else:
-            self._analyst_step = max(self._analyst_step, 1)
-
-        step = self._analyst_step
         calls: list[dict[str, Any]] = []
         if step <= 1:
             calls = [self._call("inspect_dataset", {"dataset_id": dataset_id, "max_rows": 5})]
@@ -169,3 +177,24 @@ class MockLLM:
             "id": f"mock_call_{name}",
             "type": "tool_call",
         }
+
+
+class _RunScopedMock:
+    """Delegates every LLM call to the shared singleton with a fixed run id.
+
+    The singleton stays a process-wide cache, but all mutable script state is
+    keyed by ``run_id``, so concurrent or consecutive runs are independent.
+    """
+
+    def __init__(self, mock: MockLLM, run_id: str) -> None:
+        self._mock = mock
+        self._run_id = run_id
+
+    def invoke(self, messages: list[Any]) -> Any:
+        return self._mock._invoke(messages, run_id=self._run_id)
+
+    def bind_tools(self, tools: list[Any]) -> "_RunScopedMock":
+        return self
+
+    def with_structured_output(self, schema: Any) -> "_RunScopedMock":
+        return self

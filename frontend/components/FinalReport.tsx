@@ -6,6 +6,12 @@ interface FinalReportProps {
   reviewReason: string;
 }
 
+const REVIEW_LABELS: Record<string, string> = {
+  PASS: "审查通过",
+  REVISE: "已修订",
+  REVIEW_ERROR: "审查失败",
+};
+
 export default function FinalReport({ report, review, reviewReason }: FinalReportProps) {
   if (!report) {
     return (
@@ -15,11 +21,12 @@ export default function FinalReport({ report, review, reviewReason }: FinalRepor
       </div>
     );
   }
-  const badgeClass = review === "PASS" ? "badge success" : "badge revise";
+  const badgeClass =
+    review === "PASS" ? "badge success" : review === "REVISE" ? "badge revise" : "badge error";
   return (
     <div>
       <div className="review-row">
-        <span className={badgeClass}>{review === "PASS" ? "审查通过" : "已修订"}</span>
+        <span className={badgeClass}>{REVIEW_LABELS[review] ?? review}</span>
         {reviewReason && <span className="review-reason">{reviewReason}</span>}
       </div>
       <Markdown text={report} />

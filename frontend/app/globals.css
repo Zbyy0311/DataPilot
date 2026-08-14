@@ -703,6 +703,22 @@ button:disabled {
   padding-top: 3px;
 }
 
+.timeline-meta {
+  font-size: 0.6875rem;
+  color: var(--muted);
+}
+
+.timeline-error {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--error-weak);
+  border: 1px solid var(--error-border);
+  color: var(--error);
+  font-size: 0.75rem;
+  word-break: break-word;
+}
+
 .timeline-title {
   font-size: 0.875rem;
   font-weight: 600;
